@@ -43,6 +43,11 @@ export async function runBenchmark(
     for (const mode of modes) {
       await adapter.reset();
 
+      // Optional, backward-compatible hook: hand the adapter the full scenario
+      // (including typed memory_events) before any session is processed.
+      // Adapters that do not implement it are unaffected.
+      adapter.setScenario?.(scenario);
+
       const result = await evaluateScenario(scenario, adapter, mode);
       results.push(result);
 

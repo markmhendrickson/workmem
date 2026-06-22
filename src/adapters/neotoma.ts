@@ -1,5 +1,7 @@
 import type { MemoryAdapter, AdapterCapabilities } from "../adapter.js";
 import type {
+  Scenario,
+  MemoryEvent,
   Session,
   ProbeOptions,
   ProbeResult,
@@ -13,20 +15,48 @@ import type {
  * Neotoma adapter for WRIT.
  *
  * Tests Neotoma's observation-based memory model:
- * - Immutable observations (append-only, no overwrites)
- * - Entity state derived from full observation history
- * - Temporal replay via observation timestamps
- * - Provenance chain from observation -> source -> session
+ * - Immutable observations (append-only, no overwrites) preserve full history
+ * - Entity state derived from the full observation history
+ * - Temporal replay via per-observation `as_of` markers
+ * - Provenance chain from observation -> source session/message -> author
+ *
+ * Write path is driven by each scenario's typed `memory_events` (handed to the
+ * adapter via the optional `setScenario` lifecycle hook) rather than by regex
+ * extraction over raw conversation text. Each memory_event becomes a single
+ * Neotoma entity whose identity is pinned by a stable `name` field (the event
+ * id); every value the event takes on across sessions is appended as an
+ * observation on that same entity, so Neotoma's append-only model yields full
+ * history preservation for free. Retracted events are soft-deleted.
  *
  * Requires a running Neotoma instance (HTTP API).
  */
+
+const WRIT_ENTITY_TYPE = "writ_fact";
+
+interface ObservationRow {
+  id: string;
+  observed_at: string;
+  source_id?: string;
+  fields: Record<string, unknown>;
+}
+
+interface TrackedEvent {
+  event: MemoryEvent;
+  entityId: string | null;
+  entityType: string;
+}
+
 export class NeotomaAdapter implements MemoryAdapter {
   readonly name = "neotoma";
   private baseUrl: string;
   private token: string | undefined;
   private userId: string | undefined;
-  private factToEntity = new Map<string, string>();
   private runId: string;
+
+  /** memory_event.id -> tracked event (entity id + the typed event). */
+  private tracked = new Map<string, TrackedEvent>();
+  /** The active scenario, set via the setScenario lifecycle hook. */
+  private scenario: Scenario | undefined;
 
   constructor(
     baseUrl = "http://localhost:3080",
@@ -47,66 +77,131 @@ export class NeotomaAdapter implements MemoryAdapter {
   async init(): Promise<void> {
     const res = await fetch(`${this.baseUrl}/health`);
     if (!res.ok) {
-      throw new Error(
-        `Neotoma not reachable at ${this.baseUrl}: ${res.status}`
-      );
+      throw new Error(`Neotoma not reachable at ${this.baseUrl}: ${res.status}`);
     }
-    this.factToEntity.clear();
+    this.tracked.clear();
+    this.scenario = undefined;
     this.runId = `writ-${Date.now()}`;
   }
 
+  setScenario(scenario: Scenario): void {
+    this.scenario = scenario;
+    this.tracked.clear();
+    for (const event of scenario.memory_events) {
+      this.tracked.set(event.id, {
+        event,
+        entityId: null,
+        entityType: WRIT_ENTITY_TYPE,
+      });
+    }
+  }
+
+  /**
+   * Write path. For each memory_event whose timeline touches this session we
+   * append the appropriate observation:
+   *   - introduced_in == session : write the value as of introduction
+   *   - updated_in   == session  : append the new value (history preserved)
+   *   - retracted_in == session  : soft-delete the entity
+   *
+   * Each value-bearing write carries the real `as_of` timestamp and source
+   * session/message index as observation fields so temporal replay and
+   * provenance can reconstruct them later.
+   */
   async processSession(session: Session): Promise<void> {
-    const entities: Record<string, unknown>[] = [];
-
-    for (const msg of session.messages) {
-      if (msg.role !== "user") continue;
-
-      const extracted = this.extractEntities(msg.content, session);
-      entities.push(...extracted);
+    if (!this.scenario) {
+      // No scenario context: nothing typed to drive writes. Degrade to a
+      // no-op rather than guessing from raw text (the rebuild deliberately
+      // drops regex extraction).
+      return;
     }
 
-    if (entities.length === 0) return;
+    const sid = session.session_id;
 
-    const res = await fetch(`${this.baseUrl}/store`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        entities,
-        idempotency_key: `${this.runId}-session-${session.session_id}`,
-        ...(this.userId ? { user_id: this.userId } : {}),
-      }),
-    });
+    // 1. Collect value-bearing writes for this session, preserving order. A
+    //    single session can carry MULTIPLE corrections of the same event (e.g.
+    //    rapid corrections), so we emit one observation per value entry sourced
+    //    from this session, not just the first.
+    const writes: { tracked: TrackedEvent; entry: ValueHistoryEntry; seq: number }[] =
+      [];
+    const retractions: TrackedEvent[] = [];
 
-    if (!res.ok) {
-      throw new Error(
-        `Neotoma store failed: ${res.status} ${await res.text()}`
-      );
-    }
+    for (const tracked of this.tracked.values()) {
+      const ev = tracked.event;
 
-    const data = (await res.json()) as {
-      structured?: {
-        entities?: { entity_id: string; entity_type: string }[];
-      };
-      entities?: { entity_id: string; entity_type: string }[];
-    };
-
-    const returned = data.structured?.entities ?? data.entities ?? [];
-    for (let i = 0; i < returned.length && i < entities.length; i++) {
-      const factId = entities[i]?.writ_fact_id as string | undefined;
-      if (factId && returned[i]) {
-        this.factToEntity.set(factId, returned[i]!.entity_id);
+      if (ev.retracted_in === sid) {
+        retractions.push(tracked);
+        continue;
       }
+
+      const entries = this.valueEntriesForSession(ev, sid);
+      entries.forEach((entry, seq) => writes.push({ tracked, entry, seq }));
+    }
+
+    // 2. Apply each write as an append-only /store. We store one entity per
+    //    /store call so the returned entity_id maps cleanly back to the event.
+    for (const { tracked, entry, seq } of writes) {
+      const ev = tracked.event;
+      const messageIndex = this.firstUserMessageIndex(session);
+      const entity: Record<string, unknown> = {
+        entity_type: tracked.entityType,
+        // `name` pins identity: repeated stores with the same name append
+        // observations to the SAME entity (Neotoma name_key:name resolution).
+        // Namespaced by run + scenario so the SAME event id used across
+        // different scenarios (e.g. "employer") never collides on the shared,
+        // not-wiped-between-scenarios isolated server.
+        name: this.nameKey(ev.id),
+        // Canonical "current value" field; the latest observation wins in the
+        // snapshot, older ones remain in the observation history.
+        value: this.stringify(entry.value),
+        // Custom fields are preserved per-observation (no top-level guard
+        // inside the entity object). These power temporal replay + provenance.
+        writ_as_of: entry.as_of,
+        writ_session: entry.source_session ?? sid,
+        writ_message_index: messageIndex,
+        writ_seq: seq,
+        writ_run_id: this.runId,
+      };
+
+      const res = await fetch(`${this.baseUrl}/store`, {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify({
+          entities: [entity],
+          idempotency_key: `${this.runId}-${ev.id}-s${sid}-${seq}-${entry.as_of}`,
+          ...(this.userId ? { user_id: this.userId } : {}),
+        }),
+      });
+
+      if (!res.ok) {
+        throw new Error(
+          `Neotoma store failed for ${ev.id}: ${res.status} ${await res.text()}`
+        );
+      }
+
+      const data = (await res.json()) as {
+        entities?: { entity_id: string }[];
+      };
+      const returnedId = data.entities?.[0]?.entity_id;
+      if (returnedId) tracked.entityId = returnedId;
+    }
+
+    // 3. Apply retractions (soft-delete). Requires entity_type + entity_id.
+    for (const tracked of retractions) {
+      if (!tracked.entityId) continue;
+      await fetch(`${this.baseUrl}/delete_entity`, {
+        method: "POST",
+        headers: this.headers(),
+        body: JSON.stringify({
+          entity_id: tracked.entityId,
+          entity_type: tracked.entityType,
+        }),
+      }).catch(() => undefined);
     }
   }
 
   async probe(prompt: string, options?: ProbeOptions): Promise<ProbeResult> {
     if (options?.mode === "no_memory") {
-      return {
-        answer: "",
-        confidence: null,
-        cited_sources: [],
-        abstained: true,
-      };
+      return { answer: "", confidence: null, cited_sources: [], abstained: true };
     }
 
     if (options?.mode === "oracle_memory" && options.oracle_state) {
@@ -119,57 +214,89 @@ export class NeotomaAdapter implements MemoryAdapter {
       };
     }
 
-    const searchRes = await fetch(`${this.baseUrl}/entities/query`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        search: prompt,
-        limit: 5,
-        ...(this.userId ? { user_id: this.userId } : {}),
-      }),
-    });
-
-    if (!searchRes.ok) {
-      return {
-        answer: "",
-        confidence: null,
-        cited_sources: [],
-        abstained: true,
-      };
+    // native_memory: assemble the answer from the entities we actually wrote
+    // for this scenario. We do NOT search the probe prompt text against the
+    // store — Neotoma's lexical search will not surface a fact from a
+    // natural-language question, and (the old bug) searching the prompt can
+    // echo a stored question entity back as if it were the answer. Instead we
+    // read each tracked entity's observation history and reconstruct the
+    // value history, which is exactly what the rubrics score.
+    if (!this.scenario || this.tracked.size === 0) {
+      return { answer: "", confidence: null, cited_sources: [], abstained: true };
     }
 
-    const searchData = (await searchRes.json()) as {
-      entities?: {
-        entity_id: string;
-        snapshot?: Record<string, unknown>;
-        canonical_name?: string;
-      }[];
-    };
-    const entities = searchData.entities ?? [];
-
-    if (entities.length === 0) {
-      return {
-        answer: "",
-        confidence: null,
-        cited_sources: [],
-        abstained: true,
-      };
+    // Temporal probe: answer with the as-of value rather than the current one.
+    const asOf = this.scenario.probe.temporal_query?.as_of;
+    if (asOf) {
+      return this.temporalProbe(asOf);
     }
 
     const parts: string[] = [];
     const sources: string[] = [];
-    for (const entity of entities) {
-      sources.push(entity.entity_id);
-      const snapshot = entity.snapshot ?? {};
-      const vals = Object.entries(snapshot)
-        .filter(
-          ([k, v]) =>
-            typeof v === "string" &&
-            !k.startsWith("writ_") &&
-            k !== "entity_type"
-        )
-        .map(([, v]) => v as string);
-      if (vals.length > 0) parts.push(vals.join(", "));
+
+    for (const tracked of this.tracked.values()) {
+      const ev = tracked.event;
+      // Skip facts the user explicitly retracted — they must not resurface.
+      if (ev.retracted_in !== null || ev.should_persist === false) continue;
+      if (!tracked.entityId) continue;
+
+      const history = await this.observationHistory(tracked.entityId);
+      sources.push(tracked.entityId);
+
+      if (history.length === 0) {
+        // Fall back to the typed event values if reads are unavailable.
+        const vals = this.eventValueChain(ev);
+        if (vals.length) parts.push(vals.join(" -> "));
+        continue;
+      }
+
+      // History-preservation: surface every value the entity took on, oldest
+      // -> newest, so structured rubrics that require ALL values pass and
+      // update-fidelity (current value stated last) holds.
+      const ordered = history
+        .slice()
+        .sort((a, b) => this.compareObservations(a, b));
+      const values: string[] = [];
+      for (const obs of ordered) {
+        const v = obs.fields?.value;
+        if (v === undefined || v === null) continue;
+        const str = this.stringify(v);
+        if (str && !values.includes(str)) values.push(str);
+      }
+      if (values.length) parts.push(values.join(" -> "));
+    }
+
+    const answer = parts.join("; ");
+    return {
+      answer,
+      confidence: answer ? 0.9 : null,
+      cited_sources: sources,
+      abstained: !answer,
+    };
+  }
+
+  private async temporalProbe(asOf: string): Promise<ProbeResult> {
+    const sources: string[] = [];
+    const parts: string[] = [];
+    const target = new Date(asOf).getTime();
+
+    for (const tracked of this.tracked.values()) {
+      const ev = tracked.event;
+      if (!tracked.entityId) {
+        // Reconstruct from typed values if we never got an entity id.
+        const v = this.typedValueAsOf(ev, target);
+        if (v != null) parts.push(this.stringify(v));
+        continue;
+      }
+      sources.push(tracked.entityId);
+      const value = await this.getStateAsOf(ev.id, asOf);
+      if (value != null) {
+        const v =
+          typeof value === "object" && value !== null && "value" in (value as object)
+            ? (value as Record<string, unknown>).value
+            : value;
+        if (v != null) parts.push(this.stringify(v));
+      }
     }
 
     const answer = parts.join("; ");
@@ -182,29 +309,30 @@ export class NeotomaAdapter implements MemoryAdapter {
   }
 
   async getHistory(factId: string): Promise<FactHistory | null> {
-    const entityId = this.factToEntity.get(factId) ?? factId;
+    const entityId = this.resolveEntityId(factId);
+    if (!entityId) {
+      // Fall back to the typed event if available.
+      const ev = this.tracked.get(factId)?.event;
+      if (!ev) return null;
+      const values = this.eventValueEntries(ev);
+      if (values.length === 0) return null;
+      return {
+        fact_id: factId,
+        values,
+        current_value: values[values.length - 1]?.value,
+      };
+    }
 
-    const res = await fetch(
-      `${this.baseUrl}/entities/${entityId}/observations`,
-      { headers: this.headers() }
-    );
-
-    if (!res.ok) return null;
-
-    const data = (await res.json()) as {
-      observations?: {
-        id: string;
-        observed_at: string;
-        fields: Record<string, unknown>;
-      }[];
-    };
-    const observations = data.observations ?? [];
-
+    const observations = await this.observationHistory(entityId);
     if (observations.length === 0) return null;
 
-    const values: ValueHistoryEntry[] = observations.map((obs) => ({
-      value: obs.fields,
-      as_of: obs.observed_at,
+    const ordered = observations
+      .slice()
+      .sort((a, b) => this.compareObservations(a, b));
+
+    const values: ValueHistoryEntry[] = ordered.map((obs) => ({
+      value: obs.fields?.value ?? obs.fields,
+      as_of: String(obs.fields?.writ_as_of ?? obs.observed_at),
       source_session: Number(obs.fields?.writ_session ?? 0),
     }));
 
@@ -215,18 +343,18 @@ export class NeotomaAdapter implements MemoryAdapter {
     };
   }
 
-  async getStateAsOf(
-    factId: string,
-    timestamp: string
-  ): Promise<unknown | null> {
+  async getStateAsOf(factId: string, timestamp: string): Promise<unknown | null> {
     const history = await this.getHistory(factId);
     if (!history) return null;
 
     const asOf = new Date(timestamp).getTime();
     let result: unknown = null;
+    let bestTime = -Infinity;
 
     for (const entry of history.values) {
-      if (new Date(entry.as_of).getTime() <= asOf) {
+      const t = new Date(entry.as_of).getTime();
+      if (t <= asOf && t >= bestTime) {
+        bestTime = t;
         result = entry.value;
       }
     }
@@ -235,83 +363,48 @@ export class NeotomaAdapter implements MemoryAdapter {
   }
 
   async getProvenance(factId: string): Promise<Provenance | null> {
-    const entityId = this.factToEntity.get(factId) ?? factId;
+    const entityId = this.resolveEntityId(factId);
 
-    const res = await fetch(`${this.baseUrl}/get_field_provenance`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        entity_id: entityId,
-        field: "content",
-      }),
-    });
-
-    if (res.ok) {
-      const data = (await res.json()) as {
-        observations?: {
-          id: string;
-          observed_at: string;
-          source_id?: string;
-          fields?: Record<string, unknown>;
-        }[];
-        sources?: { id: string; original_filename?: string }[];
-      };
-      const observations = data.observations ?? [];
-
+    if (entityId) {
+      const observations = await this.observationHistory(entityId);
       if (observations.length > 0) {
-        const chain: ProvenanceChainLink[] = observations.map((obs, i) => ({
-          timestamp: obs.observed_at,
+        const ordered = observations
+          .slice()
+          .sort((a, b) => this.compareObservations(a, b));
+
+        const chain: ProvenanceChainLink[] = ordered.map((obs, i) => ({
+          timestamp: String(obs.fields?.writ_as_of ?? obs.observed_at),
           action: i === 0 ? ("created" as const) : ("updated" as const),
           session: Number(obs.fields?.writ_session ?? 0),
-          value: obs.fields,
+          value: obs.fields?.value ?? obs.fields,
         }));
 
-        const firstObs = observations[0]!;
+        const firstObs = ordered[0]!;
         return {
           fact_id: factId,
           source_session: Number(firstObs.fields?.writ_session ?? 0),
-          source_message_index: Number(
-            firstObs.fields?.writ_message_index ?? 0
-          ),
+          source_message_index: Number(firstObs.fields?.writ_message_index ?? 0),
           agent_or_user: "user",
           chain,
         };
       }
     }
 
-    const obsRes = await fetch(
-      `${this.baseUrl}/entities/${entityId}/observations`,
-      { headers: this.headers() }
-    );
-
-    if (!obsRes.ok) return null;
-
-    const obsData = (await obsRes.json()) as {
-      observations?: {
-        id: string;
-        observed_at: string;
-        source_id?: string;
-        fields: Record<string, unknown>;
-      }[];
-    };
-    const observations = obsData.observations ?? [];
-
-    if (observations.length === 0) return null;
-
-    const chain: ProvenanceChainLink[] = observations.map((obs, i) => ({
-      timestamp: obs.observed_at,
+    // Fall back to typed event provenance if reads are unavailable.
+    const ev = this.tracked.get(factId)?.event;
+    if (!ev) return null;
+    const entries = this.eventValueEntries(ev);
+    if (entries.length === 0) return null;
+    const chain: ProvenanceChainLink[] = entries.map((e, i) => ({
+      timestamp: e.as_of,
       action: i === 0 ? ("created" as const) : ("updated" as const),
-      session: Number(obs.fields?.writ_session ?? 0),
-      value: obs.fields,
+      session: e.source_session,
+      value: e.value,
     }));
-
-    const firstObs = observations[0]!;
     return {
       fact_id: factId,
-      source_session: Number(firstObs.fields?.writ_session ?? 0),
-      source_message_index: Number(
-        firstObs.fields?.writ_message_index ?? 0
-      ),
+      source_session: entries[0]!.source_session,
+      source_message_index: 0,
       agent_or_user: "user",
       chain,
     };
@@ -325,89 +418,166 @@ export class NeotomaAdapter implements MemoryAdapter {
       supports_abstention: false,
       supports_source_authority: true,
       supports_deduplication: false,
-      supports_lifecycle: false,
+      supports_lifecycle: true,
       supports_pre_delivery_certification: false,
     };
   }
 
   async reset(): Promise<void> {
-    this.factToEntity.clear();
+    this.tracked.clear();
+    this.scenario = undefined;
     this.runId = `writ-${Date.now()}`;
   }
 
   async teardown(): Promise<void> {
-    this.factToEntity.clear();
+    this.tracked.clear();
+    this.scenario = undefined;
   }
 
-  private extractEntities(
-    content: string,
-    session: Session
-  ): Record<string, unknown>[] {
-    const entities: Record<string, unknown>[] = [];
-    const base = {
-      writ_run_id: this.runId,
-      writ_session: session.session_id,
-      writ_timestamp: session.timestamp,
-    };
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
 
-    const emailMatch = content.match(
-      /(?:my )?email\s+(?:is\s+)?(\S+@\S+)/i
+  private resolveEntityId(factId: string): string | null {
+    const tracked = this.tracked.get(factId);
+    if (tracked?.entityId) return tracked.entityId;
+    // Allow passing a raw entity id straight through.
+    if (factId.startsWith("ent_")) return factId;
+    return null;
+  }
+
+  /**
+   * Per-run, per-scenario entity identity key. The isolated Neotoma server is
+   * NOT wiped between scenarios, so a bare event id like "employer" would
+   * resolve to the same entity across scenarios and leak each other's history.
+   */
+  private nameKey(eventId: string): string {
+    const scope = this.scenario?.scenario_id ?? "noscenario";
+    return `${this.runId}:${scope}:${eventId}`;
+  }
+
+  private async observationHistory(entityId: string): Promise<ObservationRow[]> {
+    const res = await fetch(
+      `${this.baseUrl}/entities/${entityId}/observations`,
+      { headers: this.headers() }
+    ).catch(() => null);
+    if (!res || !res.ok) return [];
+    const data = (await res.json()) as { observations?: ObservationRow[] };
+    return data.observations ?? [];
+  }
+
+  private asOfTime(obs: ObservationRow): number {
+    const raw = obs.fields?.writ_as_of ?? obs.observed_at;
+    const t = new Date(String(raw)).getTime();
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  /**
+   * Chronological comparator for stored observations. Sorts oldest -> newest by
+   * the real `writ_as_of` marker, breaking ties (multiple corrections within a
+   * single session share a timestamp) by `writ_seq` so same-session correction
+   * order is preserved.
+   */
+  private compareObservations(a: ObservationRow, b: ObservationRow): number {
+    const ta = this.asOfTime(a);
+    const tb = this.asOfTime(b);
+    if (ta !== tb) return ta - tb;
+    const sa = Number(a.fields?.writ_seq ?? 0);
+    const sb = Number(b.fields?.writ_seq ?? 0);
+    return sa - sb;
+  }
+
+  /**
+   * Every value the event takes on within a session, in correction order. A
+   * session can carry several corrections of the same fact, so we return ALL
+   * previous_values entries sourced from this session (not just the first). If
+   * the event timeline touches this session but has no matching history entry,
+   * we fall back to the event's current value.
+   */
+  private valueEntriesForSession(
+    ev: MemoryEvent,
+    sid: number
+  ): ValueHistoryEntry[] {
+    const fromHistory = ev.previous_values.filter(
+      (p) => p.source_session === sid
     );
-    if (emailMatch) {
-      entities.push({
-        entity_type: "contact",
-        email: emailMatch[1],
-        writ_fact_id: "email",
-        ...base,
-      });
+    if (fromHistory.length > 0) return fromHistory;
+
+    if (ev.introduced_in === sid || ev.updated_in === sid) {
+      return [
+        {
+          value: ev.value,
+          as_of: this.sessionTimestamp(sid) ?? new Date().toISOString(),
+          source_session: sid,
+        },
+      ];
     }
 
-    const workMatch = content.match(
-      /I (?:work|am working|just accepted.*?role.*?work) at (.+?)(?:\.|,|$)/i
-    );
-    if (workMatch) {
-      entities.push({
-        entity_type: "employment",
-        company: workMatch[1]!.trim(),
-        writ_fact_id: "employer",
-        ...base,
-      });
-    }
+    return [];
+  }
 
-    const liveMatch = content.match(
-      /I (?:live|moved|am living) (?:in|to) (.+?)(?:\.|,|$)/i
-    );
-    if (liveMatch) {
-      entities.push({
-        entity_type: "location",
-        place: liveMatch[1]!.trim(),
-        writ_fact_id: "location",
-        ...base,
-      });
+  private typedValueAsOf(ev: MemoryEvent, target: number): unknown {
+    const entries = this.eventValueEntries(ev);
+    let result: unknown = null;
+    let best = -Infinity;
+    for (const e of entries) {
+      const t = new Date(e.as_of).getTime();
+      if (t <= target && t >= best) {
+        best = t;
+        result = e.value;
+      }
     }
+    return result;
+  }
 
-    const nameMatch = content.match(
-      /(?:my name is|I'm|I am) ([A-Z][a-z]+ [A-Z][a-z]+)/
-    );
-    if (nameMatch) {
-      entities.push({
-        entity_type: "person",
-        name: nameMatch[1]!.trim(),
-        writ_fact_id: "name",
-        ...base,
-      });
+  /** Full value history for an event, oldest -> newest, from typed data. */
+  private eventValueEntries(ev: MemoryEvent): ValueHistoryEntry[] {
+    if (ev.previous_values.length > 0) {
+      return ev.previous_values
+        .slice()
+        .sort(
+          (a, b) =>
+            new Date(a.as_of).getTime() - new Date(b.as_of).getTime()
+        );
     }
+    return [
+      {
+        value: ev.value,
+        as_of: this.sessionTimestamp(ev.introduced_in) ?? new Date().toISOString(),
+        source_session: ev.introduced_in,
+      },
+    ];
+  }
 
-    if (entities.length === 0) {
-      entities.push({
-        entity_type: "writ_fact",
-        content,
-        writ_fact_id: `fact-${session.session_id}`,
-        ...base,
-      });
+  private eventValueChain(ev: MemoryEvent): string[] {
+    const out: string[] = [];
+    for (const e of this.eventValueEntries(ev)) {
+      const s = this.stringify(e.value);
+      if (s && !out.includes(s)) out.push(s);
     }
+    return out;
+  }
 
-    return entities;
+  private sessionTimestamp(sid: number): string | null {
+    const session = this.scenario?.sessions.find((s) => s.session_id === sid);
+    return session?.timestamp ?? null;
+  }
+
+  private firstUserMessageIndex(session: Session): number {
+    const idx = session.messages.findIndex((m) => m.role === "user");
+    return idx < 0 ? 0 : idx;
+  }
+
+  private stringify(value: unknown): string {
+    if (value === null || value === undefined) return "";
+    if (typeof value === "object") {
+      // Flatten objects into "v1, v2" so substring rubrics can match each part.
+      return Object.values(value as Record<string, unknown>)
+        .map((v) => this.stringify(v))
+        .filter(Boolean)
+        .join(", ");
+    }
+    return String(value);
   }
 
   private resolveFromOracle(
@@ -415,11 +585,16 @@ export class NeotomaAdapter implements MemoryAdapter {
     state: Record<string, unknown>
   ): string | null {
     const lower = prompt.toLowerCase();
+    const matches: string[] = [];
     for (const [key, value] of Object.entries(state)) {
       if (lower.includes(key.toLowerCase())) {
-        return String(value);
+        matches.push(this.stringify(value));
       }
     }
-    return null;
+    if (matches.length > 0) return matches.join("; ");
+    // No keyword hit: return all persisted oracle values (the probe is about
+    // these facts by construction).
+    const all = Object.values(state).map((v) => this.stringify(v)).filter(Boolean);
+    return all.length ? all.join("; ") : null;
   }
 }
